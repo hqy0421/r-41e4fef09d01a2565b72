@@ -4,7 +4,7 @@ use phasecompass::SourceId;
 use std::path::PathBuf;
 
 fn usage() {
-    eprintln!("usage:\n  phasecompass-lab <baseline|delay-step|source-failover|sequence-wrap> [--trace FILE]\n  phasecompass-lab make-v1 FILE\n  phasecompass-lab inspect FILE\n  phasecompass-lab replay FILE\n  phasecompass-lab migrate-v1 INPUT OUTPUT SOURCE_HEX EPOCH");
+    eprintln!("usage:\n  phasecompass-lab <baseline|delay-step|source-failover|sequence-wrap|dual-path> [--trace FILE]\n  phasecompass-lab make-v1 FILE\n  phasecompass-lab inspect FILE\n  phasecompass-lab replay FILE\n  phasecompass-lab migrate-v1 INPUT OUTPUT SOURCE_HEX EPOCH");
 }
 
 fn main() {
@@ -15,7 +15,7 @@ fn run() -> phasecompass::Result<()> {
     let mut args = std::env::args().skip(1);
     let Some(command) = args.next() else { usage(); std::process::exit(2) };
     match command.as_str() {
-        "baseline" | "delay-step" | "source-failover" | "sequence-wrap" => {
+        "baseline" | "delay-step" | "source-failover" | "sequence-wrap" | "dual-path" => {
             let mut trace = None;
             while let Some(arg) = args.next() {
                 if arg == "--trace" { trace = args.next().map(PathBuf::from); } else { usage(); std::process::exit(2); }

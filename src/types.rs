@@ -2,7 +2,6 @@ use std::fmt::{Display, Formatter};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Default)]
 pub struct SourceId(pub [u8; 8]);
-
 impl SourceId {
     pub const ZERO: Self = Self([0; 8]);
 
@@ -25,6 +24,19 @@ impl Display for SourceId {
         }
         Ok(())
     }
+}
+
+/// Identity of the loopback path an exchange travelled.
+///
+/// The same [`SourceId`] can be reachable over more than one loopback path.
+/// Each path carries its own round-trip asymmetry and its own calibration
+/// evidence, so the path is part of exchange identity: two half-exchanges on
+/// different paths must never be combined into one published sample.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Default)]
+pub struct PathId(pub u8);
+
+impl PathId {
+    pub const ZERO: Self = Self(0);
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -69,6 +81,7 @@ impl Timestamp {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct ExchangeKey {
     pub source: SourceId,
+    pub path: PathId,
     pub domain: u8,
     pub sequence: u16,
     pub epoch: u64,
@@ -80,6 +93,10 @@ pub enum LockState {
     Acquiring,
     Locked,
     Holdover,
+    /// The path's calibration evidence has expired.  The estimate is still
+    /// produced, but it is not a lock: the error bound is explicitly inflated
+    /// from the path's own degraded evidence, never from another path.
+    Degraded,
 }
 
 impl LockState {
@@ -89,6 +106,7 @@ impl LockState {
             Self::Acquiring => 1,
             Self::Locked => 2,
             Self::Holdover => 3,
+            Self::Degraded => 4,
         }
     }
 
@@ -98,6 +116,7 @@ impl LockState {
             1 => Some(Self::Acquiring),
             2 => Some(Self::Locked),
             3 => Some(Self::Holdover),
+            4 => Some(Self::Degraded),
             _ => None,
         }
     }
@@ -111,6 +130,14 @@ pub enum SampleDisposition {
     StaleEpoch,
     DomainMismatch,
     Duplicate,
+    /// Message arrived on a path that is not the elected active path.
+    InactivePath,
+    /// The path currently has no calibration evidence, so no sample can be
+    /// produced with a defensible error bound.
+    UncalibratedPath,
+    /// The exchange straddled a calibration replacement: its timestamps were
+    /// taken under an evidence revision that is no longer current.
+    StaleCalibration,
 }
 
 impl SampleDisposition {
@@ -122,6 +149,9 @@ impl SampleDisposition {
             Self::StaleEpoch => 3,
             Self::DomainMismatch => 4,
             Self::Duplicate => 5,
+            Self::InactivePath => 6,
+            Self::UncalibratedPath => 7,
+            Self::StaleCalibration => 8,
         }
     }
 
@@ -133,6 +163,9 @@ impl SampleDisposition {
             3 => Some(Self::StaleEpoch),
             4 => Some(Self::DomainMismatch),
             5 => Some(Self::Duplicate),
+            6 => Some(Self::InactivePath),
+            7 => Some(Self::UncalibratedPath),
+            8 => Some(Self::StaleCalibration),
             _ => None,
         }
     }

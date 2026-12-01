@@ -1,9 +1,10 @@
+use crate::calibrate::CalibrationEvidence;
 use crate::clock::ClockEvidence;
-use crate::correlate::TimestampSample;
+use crate::correlate::{OrphanReason, TimestampSample};
 use crate::elect::{ElectionDecision, ElectionReason};
 use crate::error::{Error, Result};
 use crate::servo::{AdjustmentKind, Estimate, ServoDecision};
-use crate::types::{ClockDomain, ExchangeKey, LockState, SampleDisposition, SourceId, Timestamp};
+use crate::types::{ClockDomain, ExchangeKey, LockState, PathId, SampleDisposition, SourceId, Timestamp};
 use crate::wire::crc32;
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Seek, Write};
@@ -32,6 +33,11 @@ pub enum TraceEvent {
     Estimate(Estimate),
     Clock(ClockEvidence),
     Marker { code: u16, at_ns: i64, detail: String },
+    /// A path calibration becoming effective.  Stored before the exchanges it
+    /// governs so a replay can rebuild the registry and reproduce the exact
+    /// attestation on every sample.
+    Calibration(CalibrationEvidence),
+    Orphan { key: ExchangeKey, reason: OrphanReason, at_ns: i64 },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -202,12 +208,20 @@ fn encode_event(event: &TraceEvent, version: TraceVersion) -> Result<Vec<u8>> {
                 out.extend_from_slice(&sample.key.source.0);
                 out.extend_from_slice(&sample.key.epoch.to_be_bytes());
                 out.push(sample.key.domain);
+                out.push(sample.key.path.0);
             }
             out.extend_from_slice(&sample.key.sequence.to_be_bytes());
             out.push(sample.timestamp_domain as u8);
             for value in [sample.t1_master_send, sample.t2_local_receive, sample.t3_local_send, sample.t4_master_receive,
                 sample.sync_correction_ns, sample.delay_correction_ns, sample.offset_ns, sample.mean_path_delay_ns, sample.completed_at_ns] {
                 out.extend_from_slice(&value.to_be_bytes());
+            }
+            if version == TraceVersion::V2 {
+                out.extend_from_slice(&sample.raw_offset_ns.to_be_bytes());
+                out.extend_from_slice(&sample.calibration.revision.to_be_bytes());
+                out.extend_from_slice(&sample.calibration.asymmetry_correction_ns.to_be_bytes());
+                out.extend_from_slice(&sample.calibration.effective_uncertainty_ns.to_be_bytes());
+                out.push(sample.calibration.degraded as u8);
             }
         }
         TraceEvent::Election(decision) => {
@@ -251,6 +265,22 @@ fn encode_event(event: &TraceEvent, version: TraceVersion) -> Result<Vec<u8>> {
             out.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
             out.extend_from_slice(bytes);
         }
+        TraceEvent::Calibration(evidence) => {
+            if version == TraceVersion::V1 { return Err(Error::InvalidData("v1 cannot store calibration evidence".into())); }
+            out.push(7);
+            put_calibration(&mut out, *evidence);
+        }
+        TraceEvent::Orphan { key, reason, at_ns } => {
+            if version == TraceVersion::V1 { return Err(Error::InvalidData("v1 cannot store orphan reports".into())); }
+            out.push(8);
+            out.extend_from_slice(&key.source.0);
+            out.extend_from_slice(&key.epoch.to_be_bytes());
+            out.push(key.domain);
+            out.push(key.path.0);
+            out.extend_from_slice(&key.sequence.to_be_bytes());
+            out.push(reason.as_u8());
+            out.extend_from_slice(&at_ns.to_be_bytes());
+        }
     }
     Ok(out)
 }
@@ -261,16 +291,37 @@ fn decode_event(input: &[u8], version: TraceVersion) -> Result<TraceEvent> {
     let mut cursor = Cursor::new(&input[1..]);
     match kind {
         1 => {
-            let (source, epoch, domain) = if version == TraceVersion::V2 {
-                (SourceId(cursor.array::<8>()?), cursor.u64()?, cursor.u8()?)
-            } else { (SourceId::ZERO, 0, 0) };
+            let (source, epoch, domain, path) = if version == TraceVersion::V2 {
+                (SourceId(cursor.array::<8>()?), cursor.u64()?, cursor.u8()?, PathId(cursor.u8()?))
+            } else { (SourceId::ZERO, 0, 0, PathId::ZERO) };
             let sequence = cursor.u16()?;
             let timestamp_domain = ClockDomain::from_u8(cursor.u8()?).ok_or_else(|| Error::InvalidData("sample domain".into()))?;
             let values = [cursor.i64()?, cursor.i64()?, cursor.i64()?, cursor.i64()?, cursor.i64()?, cursor.i64()?, cursor.i64()?, cursor.i64()?, cursor.i64()?];
+            // v2 appends the frozen calibration attestation.  v1 captures have
+            // no calibration records; they decode as permanent, zero-error
+            // evidence of path zero, which adds nothing to the error bound.
+            let (raw_offset_ns, calibration) = if version == TraceVersion::V2 {
+                let raw_offset_ns = cursor.i64()?;
+                let attestation = crate::calibrate::CalibrationAttestation {
+                    path,
+                    revision: cursor.u64()?,
+                    asymmetry_correction_ns: cursor.i64()?,
+                    effective_uncertainty_ns: cursor.u64()?,
+                    degraded: cursor.u8()? != 0,
+                };
+                (raw_offset_ns, attestation)
+            } else {
+                (values[6], crate::calibrate::CalibrationAttestation {
+                    path: PathId::ZERO, revision: 0, asymmetry_correction_ns: 0,
+                    effective_uncertainty_ns: 0, degraded: false,
+                })
+            };
             Ok(TraceEvent::Sample(TimestampSample {
-                key: ExchangeKey { source, domain, sequence, epoch }, timestamp_domain,
+                key: ExchangeKey { source, path, domain, sequence, epoch }, timestamp_domain,
                 t1_master_send: values[0], t2_local_receive: values[1], t3_local_send: values[2], t4_master_receive: values[3],
-                sync_correction_ns: values[4], delay_correction_ns: values[5], offset_ns: values[6], mean_path_delay_ns: values[7], completed_at_ns: values[8],
+                sync_correction_ns: values[4], delay_correction_ns: values[5], raw_offset_ns,
+                offset_ns: values[6], mean_path_delay_ns: values[7], completed_at_ns: values[8],
+                calibration,
             }))
         }
         2 => {
@@ -303,6 +354,17 @@ fn decode_event(input: &[u8], version: TraceVersion) -> Result<TraceEvent> {
             let detail = String::from_utf8(cursor.bytes(length)?.to_vec()).map_err(|_| Error::InvalidData("marker utf8".into()))?;
             Ok(TraceEvent::Marker { code, at_ns, detail })
         }
+        7 => Ok(TraceEvent::Calibration(cursor.calibration()?)),
+        8 => {
+            let source = SourceId(cursor.array::<8>()?);
+            let epoch = cursor.u64()?;
+            let domain = cursor.u8()?;
+            let path = PathId(cursor.u8()?);
+            let sequence = cursor.u16()?;
+            let reason = OrphanReason::from_u8(cursor.u8()?).ok_or_else(|| Error::InvalidData("orphan reason".into()))?;
+            let at_ns = cursor.i64()?;
+            Ok(TraceEvent::Orphan { key: ExchangeKey { source, path, domain, sequence, epoch }, reason, at_ns })
+        }
         _ => Err(Error::InvalidData(format!("unknown trace event {kind}"))),
     }
 }
@@ -323,6 +385,20 @@ fn put_estimate(out: &mut Vec<u8>, estimate: Estimate) {
     out.push(estimate.state.as_u8());
     out.push(match estimate.adjustment { AdjustmentKind::None => 0, AdjustmentKind::Step => 1, AdjustmentKind::Slew => 2 });
     out.extend_from_slice(&estimate.sample_time_ns.to_be_bytes());
+}
+
+fn put_calibration(out: &mut Vec<u8>, evidence: CalibrationEvidence) {
+    out.push(evidence.path.0);
+    out.extend_from_slice(&evidence.revision.to_be_bytes());
+    out.extend_from_slice(&evidence.asymmetry_correction_ns.to_be_bytes());
+    out.extend_from_slice(&evidence.uncertainty_ns.to_be_bytes());
+    out.extend_from_slice(&evidence.effective_from_ns.to_be_bytes());
+    out.push(evidence.expires_at_ns.is_some() as u8);
+    if let Some(expires_at) = evidence.expires_at_ns {
+        out.extend_from_slice(&expires_at.to_be_bytes());
+    }
+    out.extend_from_slice(&evidence.degraded_floor_ns.to_be_bytes());
+    out.extend_from_slice(&evidence.degraded_drift_ppb.to_be_bytes());
 }
 
 struct Cursor<'a> { input: &'a [u8], position: usize }
@@ -354,6 +430,21 @@ impl<'a> Cursor<'a> {
         let sample_time_ns = self.i64()?;
         Ok(Estimate { revision, source, election_epoch, offset_ns, mean_path_delay_ns, frequency_ppb, error_bound_ns, state, adjustment, sample_time_ns })
     }
+
+    fn calibration(&mut self) -> Result<CalibrationEvidence> {
+        let path = PathId(self.u8()?);
+        let revision = self.u64()?;
+        let asymmetry_correction_ns = self.i64()?;
+        let uncertainty_ns = self.u64()?;
+        let effective_from_ns = self.i64()?;
+        let expires_at_ns = if self.u8()? == 0 { None } else { Some(self.i64()?) };
+        let degraded_floor_ns = self.u64()?;
+        let degraded_drift_ppb = self.u64()?;
+        Ok(CalibrationEvidence {
+            path, revision, asymmetry_correction_ns, uncertainty_ns,
+            effective_from_ns, expires_at_ns, degraded_floor_ns, degraded_drift_ppb,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -366,9 +457,14 @@ mod tests {
     }
 
     fn sample() -> TimestampSample {
-        TimestampSample { key: ExchangeKey { source: SourceId::from_u64(7), domain: 1, sequence: 9, epoch: 3 },
+        TimestampSample { key: ExchangeKey { source: SourceId::from_u64(7), path: PathId(2), domain: 1, sequence: 9, epoch: 3 },
             timestamp_domain: ClockDomain::Simulated, t1_master_send: 1, t2_local_receive: 2, t3_local_send: 3, t4_master_receive: 4,
-            sync_correction_ns: 5, delay_correction_ns: 6, offset_ns: 7, mean_path_delay_ns: 8, completed_at_ns: 9 }
+            sync_correction_ns: 5, delay_correction_ns: 6, raw_offset_ns: 70, offset_ns: 7, mean_path_delay_ns: 8,
+            calibration: crate::calibrate::CalibrationAttestation {
+                path: PathId(2), revision: 11, asymmetry_correction_ns: 126,
+                effective_uncertainty_ns: 500, degraded: true,
+            },
+            completed_at_ns: 9 }
     }
 
     #[test]
@@ -378,9 +474,35 @@ mod tests {
         writer.append(&TraceEvent::Sample(sample())).unwrap();
         writer.append(&TraceEvent::Marker { code: 4, at_ns: 5, detail: "done".into() }).unwrap();
         writer.flush_durable().unwrap();
-        assert_eq!(TraceReader::open(&path).unwrap().read_all().unwrap().len(), 2);
+        let records = TraceReader::open(&path).unwrap().read_all().unwrap();
+        assert_eq!(records.len(), 2);
+        let TraceEvent::Sample(round_tripped) = &records[0].event else { panic!() };
+        assert_eq!(round_tripped, &sample());
         std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(40).unwrap();
         assert!(inspect(&path).unwrap().truncated_at.is_some());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn calibration_and_orphan_records_round_trip() {
+        let path = temp_path("v2-cal");
+        let evidence = CalibrationEvidence {
+            path: PathId(4), revision: 9, asymmetry_correction_ns: -40_000, uncertainty_ns: 5_000,
+            effective_from_ns: 100, expires_at_ns: Some(9_000), degraded_floor_ns: 80_000,
+            degraded_drift_ppb: 1_000_000,
+        };
+        let orphan = TraceEvent::Orphan {
+            key: ExchangeKey { source: SourceId::from_u64(3), path: PathId(4), domain: 1, sequence: 7, epoch: 2 },
+            reason: crate::correlate::OrphanReason::PathSwitch,
+            at_ns: 500,
+        };
+        let mut writer = TraceWriter::create(&path, TraceVersion::V2).unwrap();
+        writer.append(&TraceEvent::Calibration(evidence)).unwrap();
+        writer.append(&orphan).unwrap();
+        writer.flush_durable().unwrap();
+        let records = TraceReader::open(&path).unwrap().read_all().unwrap();
+        assert_eq!(records[0].event, TraceEvent::Calibration(evidence));
+        assert_eq!(records[1].event, orphan);
         let _ = std::fs::remove_file(path);
     }
 

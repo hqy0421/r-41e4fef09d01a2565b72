@@ -1,5 +1,5 @@
 use crate::error::{Error, Result};
-use crate::types::{ClockDomain, SourceId, Timestamp};
+use crate::types::{ClockDomain, PathId, SourceId, Timestamp};
 use std::net::{SocketAddr, UdpSocket};
 use std::time::Duration;
 
@@ -13,6 +13,9 @@ pub struct Header {
     pub sequence: u16,
     pub source: SourceId,
     pub flags: u8,
+    /// Loopback path this frame travels.  Frames on different paths carry
+    /// independent calibration evidence and are never correlated together.
+    pub path: PathId,
     pub correction_nanos: i64,
 }
 
@@ -80,7 +83,8 @@ pub fn encode(message: &Message) -> Vec<u8> {
     out.extend_from_slice(&header.sequence.to_be_bytes());
     out.extend_from_slice(&header.source.0);
     out.push(header.flags);
-    out.extend_from_slice(&[0; 3]);
+    out.push(header.path.0);
+    out.extend_from_slice(&[0; 2]);
     out.extend_from_slice(&header.correction_nanos.to_be_bytes());
     out.extend_from_slice(&0u32.to_be_bytes());
     match message {
@@ -140,6 +144,7 @@ pub fn decode(frame: &[u8]) -> Result<Message> {
         sequence: u16::from_be_bytes(frame[6..8].try_into().unwrap()),
         source: SourceId(frame[8..16].try_into().unwrap()),
         flags: frame[16],
+        path: PathId(frame[17]),
         correction_nanos: i64::from_be_bytes(frame[20..28].try_into().unwrap()),
     };
     let payload = &frame[HEADER_LEN..body_end];
@@ -236,7 +241,7 @@ mod tests {
     use super::*;
 
     fn header() -> Header {
-        Header { domain: 7, sequence: 42, source: SourceId::from_u64(9), flags: Header::TWO_STEP, correction_nanos: 11 }
+        Header { domain: 7, sequence: 42, source: SourceId::from_u64(9), flags: Header::TWO_STEP, path: PathId(3), correction_nanos: 11 }
     }
 
     #[test]

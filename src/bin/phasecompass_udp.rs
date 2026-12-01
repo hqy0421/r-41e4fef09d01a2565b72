@@ -1,5 +1,5 @@
 use phasecompass::wire::{ClockQuality, Header, Message, UdpEndpoint};
-use phasecompass::{ClockDomain, Error, Result, SourceId, Timestamp};
+use phasecompass::{ClockDomain, Error, PathId, Result, SourceId, Timestamp};
 use std::net::SocketAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -32,7 +32,7 @@ fn master(address: SocketAddr) -> Result<()> {
     let sequence = request.header().sequence;
     let requester = request.header().source;
     let source = SourceId::from_u64(0x7068_6173_6563_6f6d);
-    let header = Header { domain: 7, sequence, source, flags: Header::UNICAST, correction_nanos: 0 };
+    let header = Header { domain: 7, sequence, source, flags: Header::UNICAST, path: PathId::ZERO, correction_nanos: 0 };
     let reply = match &request {
         Message::Announce { .. } => Message::Announce { header, quality: ClockQuality::default(), announce_interval_ms: 250 },
         Message::DelayReq { .. } => Message::DelayResp { header, request_received_at: Timestamp::new(ClockDomain::Realtime, now_ns()), requester },
@@ -46,7 +46,7 @@ fn master(address: SocketAddr) -> Result<()> {
 fn probe(master: SocketAddr) -> Result<()> {
     let endpoint = UdpEndpoint::bind("127.0.0.1:0".parse().unwrap(), Duration::from_secs(3))?;
     let source = SourceId::from_u64(0x7072_6f62_652d_3031);
-    let header = Header { domain: 7, sequence: 1, source, flags: Header::UNICAST, correction_nanos: 0 };
+    let header = Header { domain: 7, sequence: 1, source, flags: Header::UNICAST, path: PathId::ZERO, correction_nanos: 0 };
     let request = Message::DelayReq { header, sent_at: Timestamp::new(ClockDomain::Realtime, now_ns()) };
     endpoint.send_to(&request, master)?;
     let (reply, peer) = endpoint.recv()?;

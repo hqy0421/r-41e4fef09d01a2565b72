@@ -5,6 +5,7 @@
 //! and durable trace replay.  The [`lab`] module connects them for scenarios and
 //! the UDP binary exercises the same wire codec over a real loopback socket.
 
+pub mod calibrate;
 pub mod clock;
 pub mod correlate;
 pub mod elect;

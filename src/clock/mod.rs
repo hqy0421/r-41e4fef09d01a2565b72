@@ -69,7 +69,10 @@ impl DisciplinedClock {
         let corrected = calculated.max(self.last_output_ns);
         self.last_output_ns = corrected;
         let elapsed = raw_now.nanos.saturating_sub(anchor.published_at_ns).max(0) as u64;
-        let extra_error = if anchor.estimate.state == LockState::Holdover || anchor.estimate.state == LockState::FreeRun {
+        let extra_error = if matches!(
+            anchor.estimate.state,
+            LockState::Holdover | LockState::FreeRun | LockState::Degraded
+        ) {
             ((elapsed as u128 * self.config.free_run_error_ppb as u128) / 1_000_000_000) as u64
         } else { 0 };
         Ok(ClockEvidence {
